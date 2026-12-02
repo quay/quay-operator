@@ -367,7 +367,7 @@ func (r *QuayRegistryReconciler) checkMonitoringAvailable(
 	if len(r.WatchNamespace) > 0 {
 		msg := "monitoring is only supported in AllNamespaces mode, disabling"
 		r.Log.Info(msg)
-		return fmt.Errorf(msg)
+		return fmt.Errorf("%s", msg)
 	}
 
 	var serviceMonitors prometheusv1.ServiceMonitorList
