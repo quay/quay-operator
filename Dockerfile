@@ -1,4 +1,4 @@
-FROM quay.io/projectquay/golang:1.20 as builder
+FROM registry.access.redhat.com/ubi8/go-toolset:1.26 as builder
 
 WORKDIR /workspace
 COPY go.mod go.mod
