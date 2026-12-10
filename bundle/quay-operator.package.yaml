@@ -1,5 +1,5 @@
 packageName: quay-operator
 channels:
 - name: stable-3.14
-  currentCSV: quay-operator.3.14.10
+  currentCSV: quay-operator.3.14.12
 defaultChannel: stable-3.14
