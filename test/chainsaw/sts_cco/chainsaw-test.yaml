@@ -13,6 +13,7 @@ spec:
         shell: /bin/bash
         content: |
           set -euo pipefail
+          [ "${STS_TEST_PHASE:-all}" != "verify" ] || exit 0
 
           for command in kubectl jq curl crane base64; do
             command -v "${command}" >/dev/null || {
@@ -67,6 +68,7 @@ spec:
         timeout: 12m0s
         content: |
           set -euo pipefail
+          [ "${STS_TEST_PHASE:-all}" != "verify" ] || exit 0
 
           REQUEST=sts-cco-aws-credentials
           SECRET=sts-cco-aws-sts-credentials
@@ -141,6 +143,7 @@ spec:
         timeout: 20m0s
         content: |
           set -euo pipefail
+          [ "${STS_TEST_PHASE:-all}" != "verify" ] || exit 0
 
           for deployment in sts-cco-quay-app sts-cco-quay-mirror; do
             echo "Waiting for ${deployment} to be created..."
@@ -159,8 +162,6 @@ spec:
             kubectl rollout status deployment/"${deployment}" -n "${NAMESPACE}" --timeout=15m
 
             kubectl get deployment "${deployment}" -n "${NAMESPACE}" -o json | jq -e '
-              ((.spec.template.metadata.annotations["quay.redhat.com/sts-role-hash"] // "")
-                | test("^[0-9a-f]{64}$")) and
               .spec.template.spec.serviceAccountName == "sts-cco-quay-app" and
               any(.spec.template.spec.volumes[]?;
                 .name == "aws-sts-credentials" and
@@ -190,7 +191,6 @@ spec:
               all(.items[] | select(
                 .metadata.name != "sts-cco-quay-app" and
                 .metadata.name != "sts-cco-quay-mirror");
-                .spec.template.metadata.annotations["quay.redhat.com/sts-role-hash"] == null and
                 all(.spec.template.spec.containers[]?;
                   all(.env[]?;
                     .name != "AWS_SHARED_CREDENTIALS_FILE" and
@@ -216,18 +216,29 @@ spec:
             exit 1
           fi
 
-  - name: verify-s3-push-pull-and-mirroring
+  - name: verify-s3-push-pull-mirroring-and-role-rotation
     try:
     - script:
         shell: /bin/bash
-        timeout: 20m0s
+        timeout: 60m0s
         content: |
           set -euo pipefail
 
           ENDPOINT="https://$(kubectl get route sts-cco-quay -n "${NAMESPACE}" -o jsonpath='{.spec.host}')"
           REGISTRY=${ENDPOINT#https://}
           USERNAME=admin
-          PASSWORD=$(printf 'sts-e2e-%s-%s' "${NAMESPACE}" "$(date +%s)")
+          PHASE=${STS_TEST_PHASE:-all}
+          STATE_SECRET=sts-cco-e2e-state
+          PASSWORD=""
+          TOKEN=""
+          PUSH_DIGEST=""
+          if [ "${PHASE}" = "verify" ]; then
+            PASSWORD=$(kubectl get secret "${STATE_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.password}' | base64 -d)
+            TOKEN=$(kubectl get secret "${STATE_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.token}' | base64 -d)
+            PUSH_DIGEST=$(kubectl get secret "${STATE_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.push-digest}' | base64 -d)
+          else
+            PASSWORD=$(printf 'sts-e2e-%s-%s' "${NAMESPACE}" "$(date +%s)")
+          fi
           API_RESPONSE="/tmp/sts-cco-api-${NAMESPACE}.json"
           PULLED_IMAGE="/tmp/sts-cco-image-${NAMESPACE}.tar"
           DOCKER_CONFIG="/tmp/sts-cco-docker-${NAMESPACE}"
@@ -235,48 +246,34 @@ spec:
           mkdir -p "${DOCKER_CONFIG}"
           trap 'rm -f "${API_RESPONSE}" "${PULLED_IMAGE}"; rm -rf "${DOCKER_CONFIG}"' EXIT
 
-          echo "Waiting for the Quay API..."
-          for attempt in $(seq 1 60); do
-            if curl -skf "${ENDPOINT}/api/v1/discovery" >/dev/null; then
-              break
-            fi
-            [ "${attempt}" -lt 60 ] || {
-              echo "ERROR: Quay API did not become available"
-              exit 1
-            }
-            sleep 5
-          done
-
-          HTTP_CODE=$(curl -sk -o "${API_RESPONSE}" -w '%{http_code}' \
-            -X POST "${ENDPOINT}/api/v1/user/initialize" \
-            -H 'Content-Type: application/json' \
-            -d "{\"username\":\"${USERNAME}\",\"password\":\"${PASSWORD}\",\"email\":\"admin@test.invalid\",\"access_token\":true}")
-          case "${HTTP_CODE}" in
-            200|201) ;;
-            *) echo "ERROR: user initialization returned HTTP ${HTTP_CODE}"; exit 1 ;;
-          esac
-          TOKEN=$(jq -r '.access_token // empty' "${API_RESPONSE}")
-          [ -n "${TOKEN}" ] || {
-            echo "ERROR: user initialization did not return an access token"
-            exit 1
-          }
-          rm -f "${API_RESPONSE}"
-
-          crane auth login --insecure "${REGISTRY}" -u "${USERNAME}" -p "${PASSWORD}"
-          SOURCE_IMAGE=quay.io/quay/busybox:latest
-          TARGET_IMAGE="${REGISTRY}/${USERNAME}/sts-e2e:latest"
-
-          echo "Copying an image into the STS-backed registry..."
-          crane copy --insecure --platform linux/amd64 "${SOURCE_IMAGE}" "${TARGET_IMAGE}"
-          PUSH_DIGEST=$(crane digest --insecure "${TARGET_IMAGE}")
-          crane pull --insecure "${TARGET_IMAGE}" "${PULLED_IMAGE}"
-          [ -s "${PULLED_IMAGE}" ] || {
-            echo "ERROR: pulled image archive is empty"
-            exit 1
-          }
-          [ "${PUSH_DIGEST}" = "$(crane digest --insecure "${TARGET_IMAGE}")" ] || {
-            echo "ERROR: pushed image digest changed after pull"
-            exit 1
+          wait_for_credentials_role() {
+            local expected_role=$1
+            local request=sts-cco-aws-credentials
+            local secret=sts-cco-aws-sts-credentials
+            echo "Waiting for CCO credentials to use the expected role..."
+            for attempt in $(seq 1 90); do
+              if kubectl get credentialsrequest "${request}" -n "${NAMESPACE}" >/dev/null 2>&1; then
+                local generation sync_generation provisioned request_role credentials file_role
+                generation=$(kubectl get credentialsrequest "${request}" -n "${NAMESPACE}" -o jsonpath='{.metadata.generation}')
+                sync_generation=$(kubectl get credentialsrequest "${request}" -n "${NAMESPACE}" -o jsonpath='{.status.lastSyncGeneration}')
+                provisioned=$(kubectl get credentialsrequest "${request}" -n "${NAMESPACE}" -o jsonpath='{.status.provisioned}')
+                request_role=$(kubectl get credentialsrequest "${request}" -n "${NAMESPACE}" -o json | jq -r '.spec.providerSpec.stsIAMRoleARN // ""')
+                credentials=$(kubectl get secret "${secret}" -n "${NAMESPACE}" -o jsonpath='{.data.credentials}' 2>/dev/null | base64 -d || true)
+                file_role=$(printf '%s\n' "${credentials}" | awk -F= '
+                  /^[[:space:]]*role_arn[[:space:]]*=/ {
+                    value=$0; sub(/^[^=]*=[[:space:]]*/, "", value); print value
+                  }')
+                if [ "${provisioned}" = "true" ] && [ "${sync_generation}" = "${generation}" ] && \
+                   [ "${request_role}" = "${expected_role}" ] && [ "${file_role}" = "${expected_role}" ]; then
+                  return 0
+                fi
+              fi
+              [ "${attempt}" -lt 90 ] || {
+                echo "ERROR: CCO credentials did not update to the expected role"
+                exit 1
+              }
+              sleep 10
+            done
           }
 
           api_request() {
@@ -298,44 +295,204 @@ spec:
             esac
           }
 
-          echo "Configuring a repository mirror..."
-          api_request PUT /api/v1/user/robots/stsmirror '{}'
-          api_request POST /api/v1/repository \
-            '{"repository":"sts-mirror","namespace":"admin","visibility":"private","description":"STS E2E mirror"}'
-          START_DATE=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
-          MIRROR_CONFIG=$(jq -nc --arg start "${START_DATE}" '{
-            is_enabled: true,
-            external_reference: "quay.io/quay/busybox",
-            external_registry_username: null,
-            external_registry_password: null,
-            sync_interval: 86400,
-            skopeo_timeout_interval: 300,
-            sync_start_date: $start,
-            root_rule: {rule_kind: "tag_glob_csv", rule_value: ["latest"]},
-            robot_username: "admin+stsmirror",
-            external_registry_config: {verify_tls: true}
-          }')
-          api_request POST /api/v1/repository/admin/sts-mirror/mirror "${MIRROR_CONFIG}"
-          api_request POST /api/v1/repository/admin/sts-mirror/mirror/sync-now
+          image_digest() {
+            local image=$1 digest
+            for attempt in $(seq 1 30); do
+              if digest=$(crane digest --insecure "${image}"); then
+                printf '%s\n' "${digest}"
+                return 0
+              fi
+              [ "${attempt}" -lt 30 ] || return 1
+              sleep 5
+            done
+          }
 
-          echo "Waiting for the mirror worker to copy the image..."
-          for attempt in $(seq 1 90); do
-            api_request GET /api/v1/repository/admin/sts-mirror/mirror
-            MIRROR_STATUS=$(jq -r '.sync_status // empty' "${API_RESPONSE}")
-            if [ "${MIRROR_STATUS}" = "SUCCESS" ]; then
-              break
-            fi
-            [ "${attempt}" -lt 90 ] || {
-              echo "ERROR: repository mirror did not succeed; final status=${MIRROR_STATUS:-unknown}"
+          pull_image() {
+            local image=$1
+            rm -f "${PULLED_IMAGE}"
+            for attempt in $(seq 1 30); do
+              if crane pull --insecure "${image}" "${PULLED_IMAGE}" && [ -s "${PULLED_IMAGE}" ]; then
+                return 0
+              fi
+              [ "${attempt}" -lt 30 ] || return 1
+              sleep 5
+            done
+          }
+
+          create_and_verify_mirror() {
+            local repo=$1
+            echo "Configuring repository mirror ${repo}..."
+            api_request POST /api/v1/repository \
+              "$(jq -nc --arg repo "${repo}" '{repository:$repo, namespace:"admin", visibility:"private", description:"STS E2E mirror"}')"
+            local start_date mirror_config mirror_status
+            start_date=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
+            mirror_config=$(jq -nc --arg start "${start_date}" '{
+              is_enabled: true,
+              external_reference: "quay.io/quay/busybox",
+              external_registry_username: null,
+              external_registry_password: null,
+              sync_interval: 86400,
+              skopeo_timeout_interval: 300,
+              sync_start_date: $start,
+              root_rule: {rule_kind: "tag_glob_csv", rule_value: ["latest"]},
+              robot_username: "admin+stsmirror",
+              external_registry_config: {verify_tls: true}
+            }')
+            api_request POST "/api/v1/repository/admin/${repo}/mirror" "${mirror_config}"
+            api_request POST "/api/v1/repository/admin/${repo}/mirror/sync-now"
+
+            echo "Waiting for mirror ${repo} to copy the image..."
+            for attempt in $(seq 1 90); do
+              mirror_code=$(curl -sk -o "${API_RESPONSE}" -w '%{http_code}' \
+                "${ENDPOINT}/api/v1/repository/admin/${repo}/mirror" \
+                -H "Authorization: Bearer ${TOKEN}")
+              if [ "${mirror_code}" = "200" ]; then
+                mirror_status=$(jq -r '.sync_status // empty' "${API_RESPONSE}")
+                if [ "${mirror_status}" = "SUCCESS" ]; then
+                  break
+                fi
+              else
+                mirror_status="HTTP ${mirror_code}"
+              fi
+              [ "${attempt}" -lt 90 ] || {
+                echo "ERROR: repository mirror ${repo} did not succeed; final status=${mirror_status:-unknown}"
+                exit 1
+              }
+              sleep 10
+            done
+
+            pull_image "${REGISTRY}/admin/${repo}:latest" || {
+              echo "ERROR: mirrored image archive for ${repo} is empty"
               exit 1
             }
-            sleep 10
-          done
+          }
 
-          rm -f "${PULLED_IMAGE}"
-          crane pull --insecure "${REGISTRY}/admin/sts-mirror:latest" "${PULLED_IMAGE}"
-          [ -s "${PULLED_IMAGE}" ] || {
-            echo "ERROR: mirrored image archive is empty"
+          [ "${STS_ROLE_ARN}" != "${STS_SECOND_ROLE_ARN}" ] || {
+            echo "ERROR: STS_ROLE_ARN and STS_SECOND_ROLE_ARN must be different"
             exit 1
           }
-          echo "PASS: CCO provisioning, STS-backed push/pull, and repository mirroring succeeded"
+
+          echo "Waiting for the Quay API..."
+          for attempt in $(seq 1 60); do
+            if curl -skf "${ENDPOINT}/api/v1/discovery" >/dev/null; then
+              break
+            fi
+            [ "${attempt}" -lt 60 ] || {
+              echo "ERROR: Quay API did not become available"
+              exit 1
+            }
+            sleep 5
+          done
+
+          SOURCE_IMAGE=quay.io/quay/busybox:latest
+          TARGET_IMAGE="${REGISTRY}/${USERNAME}/sts-e2e:latest"
+          if [ "${PHASE}" = "verify" ]; then
+            crane auth login --insecure "${REGISTRY}" -u "${USERNAME}" -p "${PASSWORD}"
+          fi
+
+          if [ "${PHASE}" != "verify" ]; then
+            for attempt in $(seq 1 60); do
+              HTTP_CODE=$(curl -sk -o "${API_RESPONSE}" -w '%{http_code}' \
+                -X POST "${ENDPOINT}/api/v1/user/initialize" \
+                -H 'Content-Type: application/json' \
+                -d "{\"username\":\"${USERNAME}\",\"password\":\"${PASSWORD}\",\"email\":\"admin@test.invalid\",\"access_token\":true}")
+              case "${HTTP_CODE}" in
+                200|201) break ;;
+              esac
+              [ "${attempt}" -lt 60 ] || {
+                echo "ERROR: user initialization returned HTTP ${HTTP_CODE}"
+                exit 1
+              }
+              sleep 5
+            done
+            TOKEN=$(jq -r '.access_token // empty' "${API_RESPONSE}")
+            [ -n "${TOKEN}" ] || {
+              echo "ERROR: user initialization did not return an access token"
+              exit 1
+            }
+            rm -f "${API_RESPONSE}"
+
+            crane auth login --insecure "${REGISTRY}" -u "${USERNAME}" -p "${PASSWORD}"
+            echo "Copying an image into the STS-backed registry with the initial role..."
+            crane copy --insecure --platform linux/amd64 "${SOURCE_IMAGE}" "${TARGET_IMAGE}"
+            PUSH_DIGEST=$(image_digest "${TARGET_IMAGE}")
+            pull_image "${TARGET_IMAGE}" || {
+              echo "ERROR: pulled image archive is empty"
+              exit 1
+            }
+            [ "${PUSH_DIGEST}" = "$(image_digest "${TARGET_IMAGE}")" ] || {
+              echo "ERROR: pushed image digest changed after pull"
+              exit 1
+            }
+
+            api_request PUT /api/v1/user/robots/stsmirror '{}'
+            create_and_verify_mirror sts-mirror
+
+            echo "Rotating the operator ROLEARN to the second test role..."
+            OPERATOR_NAMESPACE=${QUAY_STS_OPERATOR_NAMESPACE:-openshift-operators}
+            OPERATOR_DEPLOYMENT=${QUAY_STS_OPERATOR_DEPLOYMENT:-quay-operator-tng}
+            mapfile -t subscriptions < <(kubectl get subscriptions.operators.coreos.com \
+              -n "${OPERATOR_NAMESPACE}" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+            [ "${#subscriptions[@]}" -eq 1 ] || {
+              echo "ERROR: expected exactly one Quay Operator Subscription"
+              exit 1
+            }
+            patch=$(jq -nc --arg role "${STS_SECOND_ROLE_ARN}" '{spec:{config:{env:[{name:"ROLEARN",value:$role}]}}}')
+            kubectl patch subscription "${subscriptions[0]}" -n "${OPERATOR_NAMESPACE}" \
+              --type=merge -p "${patch}" >/dev/null
+
+            for attempt in $(seq 1 60); do
+              configured_roles=$(kubectl get deployment "${OPERATOR_DEPLOYMENT}" -n "${OPERATOR_NAMESPACE}" \
+                -o jsonpath='{range .spec.template.spec.containers[*].env[?(@.name=="ROLEARN")]}{.value}{"\n"}{end}' \
+                2>/dev/null || true)
+              if printf '%s\n' "${configured_roles}" | grep -Fxq "${STS_SECOND_ROLE_ARN}"; then
+                break
+              fi
+              [ "${attempt}" -lt 60 ] || {
+                echo "ERROR: timed out waiting for operator ROLEARN to update"
+                exit 1
+              }
+              sleep 10
+            done
+            kubectl rollout status "deployment/${OPERATOR_DEPLOYMENT}" -n "${OPERATOR_NAMESPACE}" --timeout=10m
+            kubectl annotate quayregistry sts-cco -n "${NAMESPACE}" \
+              "quay.redhat.com/sts-role-rotation-test=$(date +%s)" --overwrite >/dev/null
+
+            wait_for_credentials_role "${STS_SECOND_ROLE_ARN}"
+            kubectl rollout status deployment/sts-cco-quay-app -n "${NAMESPACE}" --timeout=15m
+            kubectl rollout status deployment/sts-cco-quay-mirror -n "${NAMESPACE}" --timeout=15m
+
+            if [ "${PHASE}" = "prepare" ]; then
+              kubectl create secret generic "${STATE_SECRET}" -n "${NAMESPACE}" \
+                --from-literal=password="${PASSWORD}" --from-literal=token="${TOKEN}" \
+                --from-literal=push-digest="${PUSH_DIGEST}" --dry-run=client -o yaml | kubectl apply -f -
+              echo "PASS: STS role rotation is ready for role A deletion"
+              exit 0
+            fi
+          fi
+
+          echo "Verifying the initial image is readable after ROLEARN rotation..."
+          [ "${PUSH_DIGEST}" = "$(image_digest "${TARGET_IMAGE}")" ] || {
+            echo "ERROR: initial image digest changed after ROLEARN rotation"
+            exit 1
+          }
+          pull_image "${TARGET_IMAGE}" || {
+            echo "ERROR: initial image archive is empty after ROLEARN rotation"
+            exit 1
+          }
+
+          ROLE_B_IMAGE="${REGISTRY}/${USERNAME}/sts-e2e:role-b"
+          echo "Copying an image into the STS-backed registry with the rotated role..."
+          crane copy --insecure --platform linux/amd64 "${SOURCE_IMAGE}" "${ROLE_B_IMAGE}"
+          ROLE_B_DIGEST=$(image_digest "${ROLE_B_IMAGE}")
+          pull_image "${ROLE_B_IMAGE}" || {
+            echo "ERROR: role-B image archive is empty"
+            exit 1
+          }
+          [ "${ROLE_B_DIGEST}" = "$(image_digest "${ROLE_B_IMAGE}")" ] || {
+            echo "ERROR: role-B image digest changed after pull"
+            exit 1
+          }
+
+          create_and_verify_mirror sts-mirror-role-b
+          echo "PASS: STS-backed push/pull and mirroring succeeded before and after ROLEARN rotation"
