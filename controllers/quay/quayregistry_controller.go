@@ -86,6 +86,9 @@ type QuayRegistryReconciler struct {
 	WatchNamespace       string
 	Requeue              ctrl.Result
 	SkipResourceRequests bool
+	// APIReader reads straight from the API server, bypassing the cache.
+	// Used where a stale read could be exploited. Falls back to Client if nil.
+	APIReader client.Reader
 
 	// Cached API discovery results (write-once, read-many)
 	supportsRoutes             bool
@@ -787,16 +790,18 @@ func (r *QuayRegistryReconciler) quayAppDeploymentRolledOut(
 // +kubebuilder:rbac:groups=quay.redhat.com,resources=quayregistries/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods;services;secrets;configmaps;serviceaccounts;persistentvolumeclaims;events,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=route.openshift.io,resources=routes;routes/custom-host,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=route.openshift.io,resources=routes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=route.openshift.io,resources=routes/custom-host,verbs=create
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=objectbucket.io,resources=objectbucketclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=prometheusrules;servicemonitors,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=config.openshift.io,resources=apiservers;authentications;infrastructures,verbs=get
-// +kubebuilder:rbac:groups=operator.openshift.io,resources=cloudcredentials,verbs=get
+// +kubebuilder:rbac:groups=config.openshift.io,resources=apiservers;authentications;infrastructures,verbs=get;list;watch
+// +kubebuilder:rbac:groups=operator.openshift.io,resources=cloudcredentials,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cloudcredential.openshift.io,resources=credentialsrequests,verbs=create;delete;get;update
 
 // Reconcile is called every time an update happens in a QuayRegistry object. It attempts to
@@ -1711,6 +1716,16 @@ func (r *QuayRegistryReconciler) createOrUpdateObject(
 		return false, err
 	}
 
+	if route, ok := obj.(*routev1.Route); ok {
+		handled, requeue, err := r.recreateRouteOnHostChange(ctx, route, &quay, log)
+		if err != nil {
+			return false, err
+		}
+		if handled {
+			return requeue, nil
+		}
+	}
+
 	err := r.Patch(ctx, obj, client.Apply, opts...)
 	rdferr := &apiutil.ErrResourceDiscoveryFailed{}
 	if goerrors.As(err, &rdferr) && gvk == hpaGVK {
@@ -1728,6 +1743,112 @@ func (r *QuayRegistryReconciler) createOrUpdateObject(
 
 	log.Info("finished creating/updating object")
 	return false, nil
+}
+
+// recreateRouteOnHostChange replaces the existing Route with a new one when
+// its spec.host differs from the desired host. The host of an existing Route
+// is never changed in place.
+//
+// The OpenShift router gives a host claimed by several Routes to the oldest one.
+// Changing spec.host in place keeps the Route's original creation time, so a
+// host taken from the user-supplied config (SERVER_HOSTNAME, BUILDMAN_HOSTNAME)
+// could take over a host that a newer Route in another namespace already holds.
+// A newly created Route is never older than an existing claim, so the router
+// rejects a contested host instead (HostAlreadyClaimed).
+//
+// When handled is true the caller must not apply the Route in this pass: the
+// Route was recreated, or the old one is still being removed and requeue is
+// true. When handled is false the host is unchanged (or there is no Route yet)
+// and the normal apply is safe.
+func (r *QuayRegistryReconciler) recreateRouteOnHostChange(
+	ctx context.Context, desired *routev1.Route, quay *v1.QuayRegistry, log logr.Logger,
+) (handled bool, requeue bool, err error) {
+	if desired.Spec.Host == "" {
+		return false, false, nil
+	}
+
+	// Read from the API server, not the cache: a stale cached copy could miss
+	// the Route, a host change or a finalizer, and let the apply below change
+	// the host of an old Route.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var existing routev1.Route
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(desired), &existing); err != nil {
+		if errors.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+
+	if existing.Spec.Host == desired.Spec.Host {
+		return false, false, nil
+	}
+
+	// Only replace a Route this QuayRegistry owns. Applying over a Route owned
+	// by someone else would change its host in place, so refuse instead.
+	if !v1.Owns(*quay, &existing) {
+		return true, false, fmt.Errorf(
+			"route %s/%s is not owned by QuayRegistry %s, refusing to change its host",
+			existing.Namespace, existing.Name, quay.GetName(),
+		)
+	}
+
+	if existing.DeletionTimestamp != nil {
+		log.Info("route with old host is still being deleted, will requeue")
+		return true, true, nil
+	}
+
+	// Make sure the new Route would be accepted (host format, webhooks,
+	// routes/custom-host permission) before removing the old one, so a bad
+	// host leaves the registry with its old Route instead of none.
+	probe := desired.DeepCopy()
+	probe.Name = ""
+	probe.GenerateName = desired.Name + "-"
+	probe.ResourceVersion = ""
+	probe.UID = ""
+	if err := r.Create(ctx, probe, client.DryRunAll, client.FieldOwner("quay-operator")); err != nil {
+		log.Error(err, "new route would be rejected, keeping the existing route", "newHost", desired.Spec.Host)
+		return true, false, fmt.Errorf("route with host %q would be rejected: %w", desired.Spec.Host, err)
+	}
+
+	log.Info(
+		"route host changed, recreating route",
+		"oldHost", existing.Spec.Host,
+		"newHost", desired.Spec.Host,
+	)
+
+	// The UID precondition makes sure only the Route that was read is deleted.
+	uid := existing.UID
+	err = r.Delete(ctx, &existing, client.Preconditions{UID: &uid})
+	switch {
+	case err == nil, errors.IsNotFound(err):
+	case errors.IsConflict(err):
+		log.Info("route changed while recreating it, will requeue")
+		return true, true, nil
+	default:
+		log.Error(err, "failed to delete route with old host")
+		return true, false, err
+	}
+
+	// Create, never apply: if the old Route still exists (for example a
+	// finalizer keeps it terminating), Create fails instead of changing the
+	// host of the old Route.
+	fresh := desired.DeepCopy()
+	fresh.ResourceVersion = ""
+	fresh.UID = ""
+	if err := r.Create(ctx, fresh, client.FieldOwner("quay-operator")); err != nil {
+		if errors.IsAlreadyExists(err) {
+			log.Info("route with old host is still being deleted, will requeue")
+			return true, true, nil
+		}
+		log.Error(err, "failed to create route with new host")
+		return true, false, err
+	}
+
+	log.Info("recreated route with new host")
+	return true, false, nil
 }
 
 func (r *QuayRegistryReconciler) clearRollingUpdateForRecreate(ctx context.Context, obj client.Object, log logr.Logger) error {

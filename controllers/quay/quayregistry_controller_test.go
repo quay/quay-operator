@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	goerrors "errors"
 	"strings"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	routev1 "github.com/openshift/api/route/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -18,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -207,6 +210,253 @@ func TestClearRollingUpdateForRecreate(t *testing.T) {
 	}
 	if got.Spec.Strategy.RollingUpdate != nil {
 		t.Fatal("expected rollingUpdate to be cleared")
+	}
+}
+
+func TestRecreateRouteOnHostChange(t *testing.T) {
+	const (
+		oldHost = "registry.example.com"
+		newHost = "victim.apps.example.com"
+	)
+
+	quay := &v1.QuayRegistry{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-registry",
+			Namespace: "tenant",
+			UID:       types.UID("registry-uid"),
+		},
+	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: v1.GroupVersion.String(),
+		Kind:       "QuayRegistry",
+		Name:       quay.Name,
+		UID:        quay.UID,
+	}
+	newRoute := func(host string) *routev1.Route {
+		return &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "test-registry-quay",
+				Namespace:       "tenant",
+				OwnerReferences: []metav1.OwnerReference{ownerRef},
+			},
+			Spec: routev1.RouteSpec{
+				Host: host,
+				To:   routev1.RouteTargetReference{Kind: "Service", Name: "test-registry-quay-app"},
+			},
+		}
+	}
+	withFinalizer := func(r *routev1.Route) *routev1.Route {
+		r.Finalizers = []string{"example.com/hold"}
+		return r
+	}
+	isDryRun := func(opts []client.CreateOption) bool {
+		co := &client.CreateOptions{}
+		co.ApplyOptions(opts)
+		return len(co.DryRun) > 0
+	}
+	conflict := k8serrors.NewConflict(
+		schema.GroupResource{Group: "route.openshift.io", Resource: "routes"},
+		"test-registry-quay", goerrors.New("uid precondition failed"),
+	)
+
+	for _, tt := range []struct {
+		name        string
+		existing    *routev1.Route
+		desiredHost string
+		// staleCache makes the cached client report the Route as missing,
+		// while the API reader still sees it.
+		staleCache  bool
+		funcs       interceptor.Funcs
+		wantHandled bool
+		wantRequeue bool
+		wantErr     bool
+		// wantHost is the host of the stored Route afterwards, "" if none.
+		wantHost        string
+		wantNewInstance bool
+	}{
+		{
+			name:        "no existing route is left to the apply",
+			desiredHost: newHost,
+		},
+		{
+			name:        "same host is left to the apply",
+			existing:    newRoute(oldHost),
+			desiredHost: oldHost,
+			wantHost:    oldHost,
+		},
+		{
+			name:        "empty desired host is left to the apply",
+			existing:    newRoute(oldHost),
+			desiredHost: "",
+			wantHost:    oldHost,
+		},
+		{
+			name:            "changed host recreates the route",
+			existing:        newRoute(oldHost),
+			desiredHost:     newHost,
+			wantHandled:     true,
+			wantHost:        newHost,
+			wantNewInstance: true,
+		},
+		{
+			name:        "finalizer keeps old route, host is not changed in place",
+			existing:    withFinalizer(newRoute(oldHost)),
+			desiredHost: newHost,
+			wantHandled: true,
+			wantRequeue: true,
+			wantHost:    oldHost,
+		},
+		{
+			name: "already terminating route requeues without deleting again",
+			existing: func() *routev1.Route {
+				r := withFinalizer(newRoute(oldHost))
+				r.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				return r
+			}(),
+			desiredHost: newHost,
+			funcs: interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					return goerrors.New("delete must not be called")
+				},
+			},
+			wantHandled: true,
+			wantRequeue: true,
+			wantHost:    oldHost,
+		},
+		{
+			name:            "stale cache does not skip the check",
+			existing:        newRoute(oldHost),
+			desiredHost:     newHost,
+			staleCache:      true,
+			wantHandled:     true,
+			wantHost:        newHost,
+			wantNewInstance: true,
+		},
+		{
+			name:        "rejected new host keeps the old route",
+			existing:    newRoute(oldHost),
+			desiredHost: newHost,
+			funcs: interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if isDryRun(opts) {
+						return k8serrors.NewForbidden(
+							schema.GroupResource{Group: "route.openshift.io", Resource: "routes/custom-host"},
+							obj.GetName(), goerrors.New("no permission to set the host field"),
+						)
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			},
+			wantHandled: true,
+			wantErr:     true,
+			wantHost:    oldHost,
+		},
+		{
+			name: "route not owned by the registry is refused",
+			existing: func() *routev1.Route {
+				r := newRoute(oldHost)
+				r.OwnerReferences = nil
+				return r
+			}(),
+			desiredHost: newHost,
+			wantHandled: true,
+			wantErr:     true,
+			wantHost:    oldHost,
+		},
+		{
+			name: "route owned by another registry is refused",
+			existing: func() *routev1.Route {
+				r := newRoute(oldHost)
+				r.OwnerReferences[0].UID = "other-registry-uid"
+				return r
+			}(),
+			desiredHost: newHost,
+			wantHandled: true,
+			wantErr:     true,
+			wantHost:    oldHost,
+		},
+		{
+			name:        "uid conflict on delete requeues",
+			existing:    newRoute(oldHost),
+			desiredHost: newHost,
+			funcs: interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					return conflict
+				},
+			},
+			wantHandled: true,
+			wantRequeue: true,
+			wantHost:    oldHost,
+		},
+		{
+			name:        "other delete errors are returned",
+			existing:    newRoute(oldHost),
+			desiredHost: newHost,
+			funcs: interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					return goerrors.New("boom")
+				},
+			},
+			wantHandled: true,
+			wantErr:     true,
+			wantHost:    oldHost,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := runtime.NewScheme()
+			if err := routev1.AddToScheme(s); err != nil {
+				t.Fatalf("adding route scheme: %v", err)
+			}
+
+			// The fake client does not assign UIDs, so mark the seeded Route
+			// to tell it apart from a recreated one.
+			const oldMarker = "test/original-route"
+			var objs []client.Object
+			if tt.existing != nil {
+				tt.existing.Annotations = map[string]string{oldMarker: "true"}
+				objs = append(objs, tt.existing)
+			}
+			apiServer := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+
+			funcs := tt.funcs
+			if tt.staleCache {
+				funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return k8serrors.NewNotFound(schema.GroupResource{Group: "route.openshift.io", Resource: "routes"}, key.Name)
+				}
+			}
+			cached := interceptor.NewClient(apiServer, funcs)
+
+			reconciler := &QuayRegistryReconciler{Client: cached, APIReader: apiServer}
+
+			desired := newRoute(tt.desiredHost)
+			handled, requeue, err := reconciler.recreateRouteOnHostChange(context.Background(), desired, quay, testLogger)
+
+			if tt.wantErr != (err != nil) {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if handled != tt.wantHandled {
+				t.Errorf("handled = %v, want %v", handled, tt.wantHandled)
+			}
+			if requeue != tt.wantRequeue {
+				t.Errorf("requeue = %v, want %v", requeue, tt.wantRequeue)
+			}
+
+			var got routev1.Route
+			err = apiServer.Get(context.Background(), client.ObjectKeyFromObject(desired), &got)
+			switch {
+			case tt.wantHost == "" && err == nil:
+				t.Errorf("expected no route, found one with host %q", got.Spec.Host)
+			case tt.wantHost != "" && err != nil:
+				t.Fatalf("expected route with host %q: %v", tt.wantHost, err)
+			case tt.wantHost != "" && got.Spec.Host != tt.wantHost:
+				t.Errorf("route host = %q, want %q", got.Spec.Host, tt.wantHost)
+			}
+			if tt.wantHost != "" && tt.existing != nil {
+				if isNew := got.Annotations[oldMarker] == ""; isNew != tt.wantNewInstance {
+					t.Errorf("route recreated = %v, want %v", isNew, tt.wantNewInstance)
+				}
+			}
+		})
 	}
 }
 

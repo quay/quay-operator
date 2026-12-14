@@ -25,13 +25,18 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - namespaces
+  - endpoints
   verbs:
   - get
   - list
-  - patch
-  - update
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+  - patch
 - apiGroups:
   - apps
   resources:
@@ -175,7 +180,6 @@ rules:
   - route.openshift.io
   resources:
   - routes
-  - routes/custom-host
   verbs:
   - create
   - delete
@@ -184,3 +188,9 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
