@@ -18,6 +18,7 @@ package main
 
 import (
 	"flag"
+	corev1 "k8s.io/api/core/v1"
 	"os"
 	"sync"
 	"time"
@@ -71,6 +72,11 @@ func main() {
 		LeaderElectionID:   "7daa4ab6.quay.redhat.com",
 		Namespace:          namespace,
 		ClientDisableCacheFor: []client.Object{
+			// Namespace is cluster-scoped, so reading it through the cache would
+			// need a cluster-wide list and watch. The operator only gets the
+			// registry's namespace and openshift-config-managed, so read them
+			// directly and keep the namespace permissions to get and patch.
+			&corev1.Namespace{},
 			&quay.QuayRegistry{},
 		},
 	})
@@ -89,6 +95,7 @@ func main() {
 		Mtx:                  &mtx,
 		Requeue:              ctrl.Result{RequeueAfter: 10 * time.Second},
 		SkipResourceRequests: skipres,
+		APIReader:            mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "QuayRegistry")
 		os.Exit(1)
