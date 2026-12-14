@@ -110,6 +110,11 @@ func main() {
 	clientOptions := client.Options{
 		Cache: &client.CacheOptions{
 			DisableFor: []client.Object{
+				// Namespace is cluster-scoped, so reading it through the cache would
+				// need a cluster-wide list and watch. The operator only gets the
+				// registry's namespace and openshift-config-managed, so read them
+				// directly and keep the namespace permissions to get and patch.
+				&corev1.Namespace{},
 				&quay.QuayRegistry{},
 				&configv1.APIServer{},
 				&corev1.Secret{},
@@ -153,6 +158,7 @@ func main() {
 		WatchNamespace:       namespace,
 		Requeue:              ctrl.Result{RequeueAfter: 10 * time.Second},
 		SkipResourceRequests: skipres,
+		APIReader:            mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "QuayRegistry")
 		os.Exit(1)
