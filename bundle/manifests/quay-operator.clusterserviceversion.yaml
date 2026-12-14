@@ -196,8 +196,11 @@ spec:
               verbs:
                 - create
                 - delete
-                - update
+                - get
+                - list
                 - patch
+                - update
+                - watch
             - apiGroups:
                 - cloudcredential.openshift.io
               resources:
@@ -214,16 +217,40 @@ spec:
                 - quay.redhat.com
               resources:
                 - quayregistries
-                - quayregistries/status
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - quay.redhat.com
+              resources:
                 - quayregistries/finalizers
               verbs:
-                - '*'
+                - update
+            - apiGroups:
+                - quay.redhat.com
+              resources:
+                - quayregistries/status
+              verbs:
+                - get
+                - patch
+                - update
             - apiGroups:
                 - apps
               resources:
                 - deployments
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - ''
               resources:
@@ -235,16 +262,27 @@ spec:
                 - persistentvolumeclaims
                 - events
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - ''
+              resources:
+                - endpoints
+              verbs:
+                - get
+                - list
+                - watch
             - apiGroups:
                 - ''
               resources:
                 - namespaces
               verbs:
                 - get
-                - watch
-                - list
-                - update
                 - patch
             - apiGroups:
                 - rbac.authorization.k8s.io
@@ -252,39 +290,80 @@ spec:
                 - roles
                 - rolebindings
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - route.openshift.io
               resources:
                 - routes
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - route.openshift.io
+              resources:
                 - routes/custom-host
               verbs:
-                - '*'
+                - create
             - apiGroups:
                 - autoscaling
               resources:
                 - horizontalpodautoscalers
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - objectbucket.io
               resources:
                 - objectbucketclaims
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - monitoring.coreos.com
               resources:
                 - prometheusrules
                 - servicemonitors
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - batch
               resources:
                 - jobs
               verbs:
-                - '*'
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
           serviceAccountName: quay-operator
     strategy: deployment
   installModes:
