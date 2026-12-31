@@ -23,6 +23,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -87,11 +89,35 @@ type QuayRegistryReconciler struct {
 	Requeue              ctrl.Result
 	SkipResourceRequests bool
 
-	// Cached API discovery results (write-once, read-many)
+	// Cached API discovery results. supportsRoutes is retried from Reconcile
+	// until the Route API is observed (PROJQUAY-14311). The other fields stay
+	// startup-only.
 	supportsRoutes             bool
 	supportsCredentialsRequest bool
+	restMapper                 meta.RESTMapper
+	routeMu                    sync.Mutex
 	clusterHostname            atomic.Pointer[string]
 	clusterWildcardCert        atomic.Pointer[[]byte]
+}
+
+var routeGroupKind = schema.GroupKind{Group: "route.openshift.io", Kind: "Route"}
+
+// ensureRouteSupport repeats Route API discovery while supportsRoutes is false.
+// SetupWithManager checks once, and that lookup often runs before
+// openshift-apiserver is serving route.openshift.io. The controller-runtime
+// v0.16 RESTMapper does not cache a failed mapping, so a later lookup succeeds
+// once the APIService is available. No watch depends on this field.
+func (r *QuayRegistryReconciler) ensureRouteSupport(log logr.Logger) {
+	r.routeMu.Lock()
+	defer r.routeMu.Unlock()
+	if r.supportsRoutes || r.restMapper == nil {
+		return
+	}
+	if _, err := r.restMapper.RESTMapping(routeGroupKind); err != nil {
+		return
+	}
+	r.supportsRoutes = true
+	log.Info("Route API detected")
 }
 
 // manageQuayDeletion makes sure that we process a QuayRegistry once it is flagged for
@@ -805,6 +831,7 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	regid := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
 	log := r.Log.WithValues("quayregistry", regid)
 	log.Info("begin reconcile")
+	r.ensureRouteSupport(log)
 
 	var quay v1.QuayRegistry
 	if err := r.Get(ctx, req.NamespacedName, &quay); err != nil {
@@ -1912,11 +1939,12 @@ func (r *QuayRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
-	// Detect Route API availability once at startup via RESTMapper (zero side effects).
-	_, err := mgr.GetRESTMapper().RESTMapping(
-		schema.GroupKind{Group: "route.openshift.io", Kind: "Route"},
-	)
-	r.supportsRoutes = (err == nil)
+	// Detect Route API availability at startup. A miss is retried from Reconcile
+	// so a pod that starts before openshift-apiserver is serving Routes can recover
+	// without a restart (PROJQUAY-14311).
+	r.restMapper = mgr.GetRESTMapper()
+	_, err := r.restMapper.RESTMapping(routeGroupKind)
+	r.supportsRoutes = err == nil
 	if r.supportsRoutes {
 		r.Log.Info("Route API detected at startup")
 	} else {
