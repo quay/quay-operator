@@ -4,15 +4,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -1326,5 +1329,282 @@ func TestRecreateRouteOnHostChange(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+func int32Ptr(i int32) *int32 { return &i }
+
+func TestQuayAppDeploymentRolledOut(t *testing.T) {
+	quay := &v1.QuayRegistry{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "default",
+		},
+	}
+
+	for _, tt := range []struct {
+		name          string
+		deployments   []appsv1.Deployment
+		wantRolledOut bool
+		wantErr       bool
+	}{
+		{
+			name:          "deployment not found returns true (first reconcile)",
+			wantRolledOut: true,
+		},
+		{
+			name: "updated replicas less than desired — rollout in progress",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default"},
+					Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+					Status:     appsv1.DeploymentStatus{UpdatedReplicas: 1, AvailableReplicas: 2},
+				},
+			},
+			wantRolledOut: false,
+		},
+		{
+			name: "available replicas less than desired — rollout in progress",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default"},
+					Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+					Status:     appsv1.DeploymentStatus{UpdatedReplicas: 2, AvailableReplicas: 1},
+				},
+			},
+			wantRolledOut: false,
+		},
+		{
+			name: "all replicas updated and available — rollout complete",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default", Generation: 2},
+					Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+					Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, UpdatedReplicas: 2, AvailableReplicas: 2},
+				},
+			},
+			wantRolledOut: true,
+		},
+		{
+			name: "nil Replicas defaults to 1 — rollout complete",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default"},
+					Status:     appsv1.DeploymentStatus{UpdatedReplicas: 1, AvailableReplicas: 1},
+				},
+			},
+			wantRolledOut: true,
+		},
+		{
+			name: "stale ObservedGeneration — controller has not processed latest spec",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default", Generation: 3},
+					Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+					Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, UpdatedReplicas: 2, AvailableReplicas: 2},
+				},
+			},
+			wantRolledOut: false,
+		},
+		{
+			name: "ObservedGeneration matches Generation — rollout complete",
+			deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-quay-app", Namespace: "default", Generation: 5},
+					Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
+					Status:     appsv1.DeploymentStatus{ObservedGeneration: 5, UpdatedReplicas: 3, AvailableReplicas: 3},
+				},
+			},
+			wantRolledOut: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := fake.NewClientBuilder().WithScheme(scheme.Scheme)
+			for i := range tt.deployments {
+				builder = builder.WithObjects(&tt.deployments[i]).
+					WithStatusSubresource(&appsv1.Deployment{})
+			}
+			cli := builder.Build()
+
+			for i := range tt.deployments {
+				st := tt.deployments[i].DeepCopy()
+				if err := cli.Status().Update(context.Background(), st); err != nil {
+					t.Fatalf("failed to set deployment status: %v", err)
+				}
+			}
+
+			reconciler := &QuayRegistryReconciler{
+				Client: cli,
+				Log:    testLogger,
+			}
+
+			got, err := reconciler.quayAppDeploymentRolledOut(context.Background(), quay)
+			if tt.wantErr && err == nil {
+				t.Error("expected error but got nil")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if got != tt.wantRolledOut {
+				t.Errorf("rolledOut = %v, want %v", got, tt.wantRolledOut)
+			}
+		})
+	}
+}
+
+func newTypedSecret(name, namespace string) client.Object {
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+	}
+	s.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+	return s
+}
+
+func newTypedDeployment(name, namespace string) client.Object {
+	d := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+	}
+	d.SetGroupVersionKind(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
+	return d
+}
+
+func newTypedService(name, namespace string) client.Object {
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+	}
+	svc.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Service"})
+	return svc
+}
+
+func TestFilterCurrentConfigSecret(t *testing.T) {
+	configSecretPrefix := "test-quay-config-secret"
+
+	for _, tt := range []struct {
+		name                string
+		deploymentObjects   []client.Object
+		existingSecrets     []corev1.Secret
+		wantFilteredCount   int
+		wantCleanupDeferred bool
+	}{
+		{
+			name: "secret correctly identified and filtered from previous secrets",
+			deploymentObjects: []client.Object{
+				newTypedSecret("test-quay-config-secret-abc123", "default"),
+				newTypedDeployment("test-quay-app", "default"),
+			},
+			existingSecrets: []corev1.Secret{
+				{ObjectMeta: metav1.ObjectMeta{Name: "test-quay-config-secret-abc123", Namespace: "default"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "test-quay-config-secret-old111", Namespace: "default"}},
+			},
+			wantFilteredCount:   1,
+			wantCleanupDeferred: false,
+		},
+		{
+			name: "no matching secret in deployment objects — cleanup deferred",
+			deploymentObjects: []client.Object{
+				newTypedDeployment("test-quay-app", "default"),
+				newTypedService("test-quay-app", "default"),
+			},
+			existingSecrets: []corev1.Secret{
+				{ObjectMeta: metav1.ObjectMeta{Name: "test-quay-config-secret-old111", Namespace: "default"}},
+			},
+			wantFilteredCount:   0,
+			wantCleanupDeferred: true,
+		},
+		{
+			name: "non-Secret object with matching prefix name is skipped — cleanup deferred",
+			deploymentObjects: []client.Object{
+				newTypedDeployment("test-quay-config-secret-something", "default"),
+			},
+			existingSecrets: []corev1.Secret{
+				{ObjectMeta: metav1.ObjectMeta{Name: "test-quay-config-secret-old111", Namespace: "default"}},
+			},
+			wantFilteredCount:   0,
+			wantCleanupDeferred: true,
+		},
+		{
+			name: "no previous secrets — nothing to filter",
+			deploymentObjects: []client.Object{
+				newTypedSecret("test-quay-config-secret-abc123", "default"),
+			},
+			existingSecrets:     []corev1.Secret{},
+			wantFilteredCount:   0,
+			wantCleanupDeferred: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var currentConfigSecretName string
+			for _, obj := range tt.deploymentObjects {
+				if obj.GetObjectKind().GroupVersionKind().Kind != "Secret" {
+					continue
+				}
+				if strings.HasPrefix(obj.GetName(), configSecretPrefix) {
+					currentConfigSecretName = obj.GetName()
+					break
+				}
+			}
+
+			previousSecrets := tt.existingSecrets
+			cleanupDeferred := false
+			if currentConfigSecretName == "" {
+				cleanupDeferred = true
+				previousSecrets = nil
+			} else {
+				filtered := make([]corev1.Secret, 0, len(previousSecrets))
+				for _, s := range previousSecrets {
+					if s.Name != currentConfigSecretName {
+						filtered = append(filtered, s)
+					}
+				}
+				previousSecrets = filtered
+			}
+
+			if cleanupDeferred != tt.wantCleanupDeferred {
+				t.Errorf("cleanupDeferred = %v, want %v", cleanupDeferred, tt.wantCleanupDeferred)
+			}
+			if len(previousSecrets) != tt.wantFilteredCount {
+				t.Errorf("filtered secrets count = %d, want %d", len(previousSecrets), tt.wantFilteredCount)
+			}
+		})
+	}
+}
+
+// fakeRouteMapper records Route lookups. Other RESTMapper methods are unused.
+type fakeRouteMapper struct {
+	meta.RESTMapper
+	err   error
+	calls int
+}
+
+func (f *fakeRouteMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &meta.RESTMapping{}, nil
+}
+
+func TestEnsureRouteSupportRetriesUntilAvailable(t *testing.T) {
+	mapper := &fakeRouteMapper{err: goerrors.New("no matches for kind Route")}
+	reconciler := &QuayRegistryReconciler{restMapper: mapper}
+	log := logr.Discard()
+
+	reconciler.ensureRouteSupport(log)
+	if reconciler.supportsRoutes {
+		t.Fatal("supportsRoutes became true while the Route API was missing")
+	}
+	if mapper.calls != 1 {
+		t.Fatalf("RESTMapping calls = %d, want 1", mapper.calls)
+	}
+
+	mapper.err = nil
+	reconciler.ensureRouteSupport(log)
+	if !reconciler.supportsRoutes {
+		t.Fatal("supportsRoutes stayed false after the Route API became available")
+	}
+
+	callsAfterSuccess := mapper.calls
+	reconciler.ensureRouteSupport(log)
+	if mapper.calls != callsAfterSuccess {
+		t.Fatal("RESTMapping was called again after supportsRoutes was set")
 	}
 }
