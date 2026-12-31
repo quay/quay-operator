@@ -1362,7 +1362,7 @@ func TestCheckManagedDatabaseReady(t *testing.T) {
 						Name:      "test-quay-database",
 						Namespace: "default",
 					},
-					Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
 				},
 			},
 			wantDBInit:      true,
@@ -1389,7 +1389,7 @@ func TestCheckManagedDatabaseReady(t *testing.T) {
 						Name:      "test-clair-postgres",
 						Namespace: "default",
 					},
-					Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
 				},
 			},
 			wantDBInit:      true,
@@ -1407,17 +1407,56 @@ func TestCheckManagedDatabaseReady(t *testing.T) {
 						Name:      "test-quay-database",
 						Namespace: "default",
 					},
-					Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
 				},
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "test-clair-postgres",
 						Namespace: "default",
 					},
-					Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1, AvailableReplicas: 1},
 				},
 			},
 			wantDBInit:      true,
+			wantClairDBInit: true,
+		},
+		{
+			name: "managed postgres available but not ready",
+			components: []v1.Component{
+				{Kind: v1.ComponentPostgres, Managed: true},
+				{Kind: v1.ComponentClairPostgres, Managed: false},
+			},
+			existingDeployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-quay-database",
+						Namespace: "default",
+					},
+					Status: appsv1.DeploymentStatus{AvailableReplicas: 1, ReadyReplicas: 0},
+				},
+			},
+			wantDBInit:      false,
+			wantClairDBInit: true,
+		},
+		{
+			name: "managed postgres scaled to zero with stale available replicas",
+			components: []v1.Component{
+				{Kind: v1.ComponentPostgres, Managed: true},
+				{Kind: v1.ComponentClairPostgres, Managed: false},
+			},
+			existingDeployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-quay-database",
+						Namespace: "default",
+					},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: int32Ptr(0),
+					},
+					Status: appsv1.DeploymentStatus{AvailableReplicas: 1, ReadyReplicas: 1},
+				},
+			},
+			wantDBInit:      false,
 			wantClairDBInit: true,
 		},
 	} {
@@ -1510,6 +1549,18 @@ func TestFilterDeferredWorkloads(t *testing.T) {
 				{"Job", "quay-app-upgrade"},
 			},
 			wantKinds: []string{"Secret", "Deployment", "Deployment", "Deployment"},
+		},
+		{
+			name:           "deferWorkloads true keeps postgres upgrade jobs and drops alembic",
+			deferWorkloads: true,
+			input: []obj{
+				{"Secret", ""},
+				{"Job", "quay-postgres-upgrade"},
+				{"Job", "clair-postgres-upgrade"},
+				{"Job", "quay-app-upgrade"},
+				{"Deployment", "quay-app"},
+			},
+			wantKinds: []string{"Secret", "Job", "Job"},
 		},
 		{
 			name:           "deferWorkloads true with no workloads is a no-op",

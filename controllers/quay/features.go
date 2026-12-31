@@ -455,9 +455,12 @@ func (r *QuayRegistryReconciler) checkObjectBucketClaimsAvailable(
 }
 
 // checkManagedDatabaseReady checks whether managed database deployments are
-// available. When a database component is unmanaged we cannot verify its
-// readiness so we optimistically mark it as initialized. When managed, the
-// corresponding deployment must have at least one available replica.
+// ready to accept connections. When a database component is unmanaged we
+// cannot verify its readiness, so we optimistically mark it as initialized.
+// When managed, the deployment must request replicas and have at least one
+// ready replica. AvailableReplicas is not sufficient: during an upgrade the
+// status can still report available replicas after the deployment has been
+// scaled to zero, and the Alembic migration job must not start against it.
 func (r *QuayRegistryReconciler) checkManagedDatabaseReady(
 	ctx context.Context, qctx *quaycontext.QuayRegistryContext, quay *v1.QuayRegistry,
 ) {
@@ -479,10 +482,15 @@ func (r *QuayRegistryReconciler) checkManagedDatabaseReady(
 				"component", component, "deployment", name)
 			return false
 		}
-		ready := dep.Status.AvailableReplicas > 0
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		ready := desired > 0 && dep.Status.ReadyReplicas > 0
 		log.Info("database deployment status",
 			"component", component,
 			"deployment", name,
+			"desiredReplicas", desired,
 			"availableReplicas", dep.Status.AvailableReplicas,
 			"readyReplicas", dep.Status.ReadyReplicas,
 			"replicas", dep.Status.Replicas,
