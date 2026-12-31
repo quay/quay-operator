@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -15,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -1935,4 +1938,45 @@ func Test_externalTLSSecretPredicate(t *testing.T) {
 			t.Error("expected false for unchanged data")
 		}
 	})
+}
+
+// fakeRouteMapper records Route lookups. Other RESTMapper methods are unused.
+type fakeRouteMapper struct {
+	meta.RESTMapper
+	err   error
+	calls int
+}
+
+func (f *fakeRouteMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &meta.RESTMapping{}, nil
+}
+
+func TestEnsureRouteSupportRetriesUntilAvailable(t *testing.T) {
+	mapper := &fakeRouteMapper{err: errors.New("no matches for kind Route")}
+	reconciler := &QuayRegistryReconciler{restMapper: mapper}
+	log := logr.Discard()
+
+	reconciler.ensureRouteSupport(log)
+	if reconciler.supportsRoutes {
+		t.Fatal("supportsRoutes became true while the Route API was missing")
+	}
+	if mapper.calls != 1 {
+		t.Fatalf("RESTMapping calls = %d, want 1", mapper.calls)
+	}
+
+	mapper.err = nil
+	reconciler.ensureRouteSupport(log)
+	if !reconciler.supportsRoutes {
+		t.Fatal("supportsRoutes stayed false after the Route API became available")
+	}
+
+	callsAfterSuccess := mapper.calls
+	reconciler.ensureRouteSupport(log)
+	if mapper.calls != callsAfterSuccess {
+		t.Fatal("RESTMapping was called again after supportsRoutes was set")
+	}
 }
