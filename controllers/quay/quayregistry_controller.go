@@ -1222,6 +1222,18 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	// A major-version upgrade scales PostgreSQL to zero before its upgrade
+	// Job runs. Alembic (quay-app-upgrade) must not start until that upgrade
+	// finishes and the new database is Ready. Marking the database
+	// uninitialized defers the migration Job. The upgrade Job itself is
+	// still created; see filterDeferredWorkloads.
+	if quayContext.NeedsPgUpgrade {
+		quayContext.DatabaseInitialized = false
+	}
+	if quayContext.NeedsClairPgUpgrade {
+		quayContext.ClairDatabaseInitialized = false
+	}
+
 	log.Info("inflating QuayRegistry into Kubernetes objects")
 	deploymentObjects, err := kustomize.Inflate(
 		quayContext, updatedQuay, cbundle, log, r.SkipResourceRequests,
@@ -1410,11 +1422,6 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.Requeue, nil
 	}
 
-	if !quayContext.DatabaseInitialized || !quayContext.ClairDatabaseInitialized {
-		r.Log.Info("requeuing to wait for managed database(s) to become ready")
-		return r.Requeue, nil
-	}
-
 	upToDate := v1.EnsureRegistryEndpoint(quayContext, updatedQuay, usercfg)
 	if !upToDate {
 		if err = r.Status().Update(ctx, updatedQuay); err != nil {
@@ -1423,7 +1430,9 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	// if postgres needs to be updated, then we need to wait until the upgrade job
+	// Postgres is scaled down while its upgrade Job runs. Record that before
+	// the database-readiness wait below, which would otherwise requeue forever
+	// because the database cannot become Ready until the upgrade Job finishes.
 	if !quayContext.ReadOnlyDeferUpgrade && (quayContext.NeedsPgUpgrade || quayContext.NeedsClairPgUpgrade) {
 		if err := r.updateWithCondition(
 			ctx,
@@ -1435,6 +1444,11 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		); err != nil {
 			log.Error(err, "failed to update `conditions` of `QuayRegistry`")
 		}
+		return r.Requeue, nil
+	}
+
+	if !quayContext.DatabaseInitialized || !quayContext.ClairDatabaseInitialized {
+		r.Log.Info("requeuing to wait for managed database(s) to become ready before migrations")
 		return r.Requeue, nil
 	}
 
@@ -2134,10 +2148,20 @@ var infrastructureComponents = map[string]bool{
 	"redis":          true,
 }
 
+// databaseUpgradeJobs are the PostgreSQL major-version upgrade Jobs. They
+// have to be created while the database deployment is scaled to zero. The
+// Alembic job (quay-app-upgrade) is intentionally absent: it waits until
+// PostgreSQL is Ready.
+var databaseUpgradeJobs = map[string]bool{
+	"quay-postgres-upgrade":  true,
+	"clair-postgres-upgrade": true,
+}
+
 // filterDeferredWorkloads removes dependent Deployments and Jobs from
 // the given slice when deferWorkloads is true. Infrastructure
-// deployments (postgres, clair-postgres, redis) are always kept.
-// When deferWorkloads is false, the slice is returned unchanged.
+// deployments (postgres, clair-postgres, redis) and the PostgreSQL
+// upgrade Jobs are always kept. When deferWorkloads is false, the slice
+// is returned unchanged.
 func filterDeferredWorkloads(objects []client.Object, deferWorkloads bool) []client.Object {
 	if !deferWorkloads {
 		return objects
@@ -2147,7 +2171,8 @@ func filterDeferredWorkloads(objects []client.Object, deferWorkloads bool) []cli
 		kind := obj.GetObjectKind().GroupVersionKind().Kind
 		if kind == "Deployment" || kind == "Job" {
 			component := obj.GetLabels()["quay-component"]
-			if !infrastructureComponents[component] {
+			keepUpgradeJob := kind == "Job" && databaseUpgradeJobs[component]
+			if !infrastructureComponents[component] && !keepUpgradeJob {
 				continue
 			}
 		}
