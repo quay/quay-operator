@@ -802,6 +802,8 @@ func (r *QuayRegistryReconciler) quayAppDeploymentRolledOut(
 // Reconcile is called every time an update happens in a QuayRegistry object. It attempts to
 // create all needed objects to get a quay instance running.
 func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var upgradeJob client.Object
+
 	regid := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
 	log := r.Log.WithValues("quayregistry", regid)
 	log.Info("begin reconcile")
@@ -1317,6 +1319,13 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 		}
 
+		// skip creation of update object until we confirm that all other components have been created
+		gvk := obj.GetObjectKind().GroupVersionKind()
+		if gvk.Kind == "Job" && gvk.Group == "batch" && strings.HasSuffix(obj.GetName(), v1.QuayUpgradeJobName) {
+			upgradeJob = obj
+			continue
+		}
+
 		requeue, err := r.createOrUpdateObject(ctx, obj, quay, log)
 		if err != nil {
 			return r.reconcileWithCondition(
@@ -1390,6 +1399,22 @@ func (r *QuayRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				v1.ConditionReasonConfigInvalid,
 				rolloutBlocked.Message,
 			)
+		}
+	}
+
+	// if we got to here then all prerequisite components have been created, so try and create an
+	// upgrade job
+	if upgradeJob != nil {
+		requeue, err := r.createOrUpdateObject(ctx, upgradeJob, quay, log)
+		if err != nil {
+			return r.reconcileWithCondition(
+				ctx, &quay, v1.ConditionTypeRolloutBlocked, metav1.ConditionTrue, v1.ConditionReasonComponentCreationFailed,
+				fmt.Sprintf("error creating/updating object %s %s: %s", upgradeJob.GetObjectKind().GroupVersionKind().Kind,
+					upgradeJob.GetName(), err.Error()),
+			)
+		}
+		if requeue {
+			return r.Requeue, nil
 		}
 	}
 
