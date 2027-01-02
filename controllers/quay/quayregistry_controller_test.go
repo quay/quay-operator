@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -772,6 +774,76 @@ var _ = Describe("Reconciling a QuayRegistry", func() {
 				_ = k8sClient.Get(context.Background(), quayRegistryName, &updatedQuayRegistry)
 				return updatedQuayRegistry.Status.CurrentVersion
 			}, time.Second*30).Should(Equal(v1.QuayVersionCurrent))
+		})
+	})
+
+	When("upgrade gating: the quay Deployment is rejected", func() {
+		BeforeEach(func() {
+			ctx := context.Background()
+			quayRegistry = newQuayRegistry("test-registry", namespace)
+			configBundle = newConfigBundle("quay-config-secret-abc123", namespace, true)
+			quayRegistry.Spec.ConfigBundleSecret = configBundle.GetName()
+			quayRegistryName = types.NamespacedName{
+				Name:      quayRegistry.Name,
+				Namespace: quayRegistry.Namespace,
+			}
+
+			for i := range quayRegistry.Spec.Components {
+				if quayRegistry.Spec.Components[i].Kind == v1.ComponentQuay {
+					quayRegistry.Spec.Components[i].Overrides = &v1.Override{
+						Resources: &v1.Resources{
+							Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("9Gi")},
+							Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+						},
+					}
+				}
+			}
+
+			// create the QuayRegistry custom resource
+			Expect(k8sClient.Create(ctx, &configBundle)).To(Succeed())
+			Expect(k8sClient.Create(ctx, quayRegistry)).To(Succeed())
+
+			// set an old version of Quay
+			quayRegistry.Status.CurrentVersion = "v3.15.0"
+			Expect(k8sClient.Status().Update(ctx, quayRegistry)).To(Succeed())
+			_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: quayRegistryName})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Mark both db deployments as available
+			dbs := []string{
+				"quay-database",
+				"clair-postgres",
+			}
+			for _, v := range dbs {
+				var dep appsv1.Deployment
+				key := types.NamespacedName{Namespace: namespace, Name: fmt.Sprintf("test-registry-%s", v)}
+				Expect(k8sClient.Get(ctx, key, &dep)).To(Succeed())
+
+				dep.Status.Replicas = 1
+				dep.Status.ReadyReplicas = 1
+				dep.Status.AvailableReplicas = 1
+				Expect(k8sClient.Status().Update(ctx, &dep)).To(Succeed())
+			}
+
+			result, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: quayRegistryName})
+		})
+
+		It("does not create the upgrade job", func() {
+			ctx := context.Background()
+			Expect(err).NotTo(HaveOccurred())
+
+			var job batchv1.Job
+			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: quayRegistryName.Namespace, Name: "test-registry-quay-app-upgrade"}, &job)
+			Expect(k8serrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("reports the rollout as blocked", func() {
+			ctx := context.Background()
+			var updated v1.QuayRegistry
+			Expect(k8sClient.Get(ctx, quayRegistryName, &updated)).To(Succeed())
+			cond := v1.GetCondition(updated.Status.Conditions, v1.ConditionTypeRolloutBlocked)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal(v1.ConditionReasonComponentCreationFailed))
 		})
 	})
 
